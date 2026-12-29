@@ -1,6 +1,6 @@
 # Build only inside the repository. Never modify or launch the supplied server.
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$DeployedJar)
+param([Parameter(Mandatory)][string]$DeployedJar, [string]$Slf4jJar)
 $ErrorActionPreference = 'Stop'
 $baseJar = (Resolve-Path -LiteralPath $DeployedJar).Path
 if ((Get-FileHash -LiteralPath $baseJar -Algorithm SHA256).Hash -ne '9EDF149F21414B8DB1824CE66A0E40DABB0F1B786C7A7104C648EC5C4B902709') {
@@ -20,9 +20,28 @@ $shore = 'TerrainSample','BiomeClassifier','SampleCatalogContext','MutableSample
     ForEach-Object { "$root/common/src/main/$pipeline/$_.java" }
 & javac --release 21 -proc:none -classpath $baseJar -d $classes "$root/common/src/main/$catalog/CoherentBiomeSelector.java" @shore
 if ($LASTEXITCODE) { throw 'Selector compilation failed.' }
+if ($Slf4jJar) {
+    $slf = (Resolve-Path -LiteralPath $Slf4jJar).Path
+    $ort = Join-Path $out 'onnxruntime_gpu-1.20.0.jar'
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [IO.Compression.ZipFile]::OpenRead($baseJar)
+    try {
+        $entry = $zip.GetEntry('META-INF/jarjar/onnxruntime_gpu-1.20.0.jar')
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $ort)
+    } finally { $zip.Dispose() }
+    & javac --release 21 -proc:none -classpath "$baseJar$sep$ort$sep$slf" -d $classes "$root/common/src/main/$pipeline/OnnxModel.java"
+    if ($LASTEXITCODE) { throw 'ONNX compilation failed.' }
+}
 Copy-Item -LiteralPath $baseJar -Destination $patched
 & jar --update --file $patched -C $classes .
 if ($LASTEXITCODE) { throw 'Class overlay failed.' }
+if ($Slf4jJar) {
+    $cp = "$patched$sep$ort$sep$slf"
+    & javac --release 21 -proc:none -classpath $cp -d $tests "$root/common/src/test/$pipeline/OnnxBuffersTest.java" "$root/common/src/test/$pipeline/ClassifierRowsTest.java"
+    if ($LASTEXITCODE) { throw 'Performance test compilation failed.' }
+    & java -Xmx384m -classpath "$tests$sep$cp" com.github.xandergos.terraindiffusionmc.pipeline.OnnxBuffersTest
+    if ($LASTEXITCODE) { throw 'Buffer test failed.' }
+}
 & javac --release 21 -proc:none -classpath $patched -d $tests "$root/common/src/test/$catalog/WarpGeometryTest.java" "$root/common/src/test/$catalog/WarpRectTest.java"
 if ($LASTEXITCODE) { throw 'Test compilation failed.' }
 foreach ($inputJar in @($baseJar, $patched)) {

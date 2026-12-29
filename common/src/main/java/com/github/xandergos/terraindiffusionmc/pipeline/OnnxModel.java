@@ -7,6 +7,8 @@ import com.github.xandergos.terraindiffusionmc.config.TerrainDiffusionConfig;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -35,6 +37,67 @@ public final class OnnxModel implements AutoCloseable {
     private static final Object GPU_SLOT_LOCK = new Object();
     private static OnnxModel gpuSlotHolder = null;
     private static OrtSession activeGpuSession = null;
+    // Shared only inside GPU_SLOT_LOCK. No per-model, per-thread or CUDA allocation.
+    private static final InputArena INPUTS = Boolean.getBoolean("terradiff.reuseGpuBuffers")
+            ? new InputArena() : null;
+    private final InferenceStats stats = Boolean.getBoolean("terradiff.inferenceStats")
+            ? new InferenceStats() : null;
+
+    static final class InputArena {
+        // Covers the 5 x 256 x 256 decoder plus noise labels and the smaller stages.
+        static final int CAPACITY = 2 * 1024 * 1024 / Float.BYTES;
+        private FloatBuffer storage;
+
+        void reset() {
+            if (storage == null) storage = ByteBuffer.allocateDirect(CAPACITY * Float.BYTES)
+                    .order(ByteOrder.nativeOrder()).asFloatBuffer();
+            storage.clear();
+        }
+
+        FloatBuffer stage(float[] values) {
+            if (values.length == 0 || values.length > storage.remaining()) return FloatBuffer.wrap(values);
+            FloatBuffer slice = storage.slice(storage.position(), values.length);
+            storage.position(storage.position() + values.length);
+            return slice.put(values).flip();
+        }
+
+        // ORT 1.20 getFloatBuffer() already copies FLOAT results into a new heap buffer.
+        // Only reuse an exact heap array. Native or partial views need an independent copy.
+        static float[] output(FloatBuffer buf) {
+            if (buf.hasArray() && buf.position() == 0 && buf.arrayOffset() == 0
+                    && buf.remaining() == buf.array().length) return buf.array();
+            float[] copy = new float[buf.remaining()];
+            buf.get(copy);
+            return copy;
+        }
+    }
+
+    // Host wall times, including transfers. No GPU synchronization or sampling thread.
+    private final class InferenceStats {
+        long calls, acquisitions, swaps, waitNs, claimNs, runNs, totalNs, stagedBytes;
+        synchronized void record(Timing t) {
+            calls++;
+            if (t.acquire) acquisitions++;
+            if (t.swap) swaps++;
+            waitNs += t.waitNs;
+            claimNs += t.claimNs;
+            runNs += t.runNs;
+            totalNs += System.nanoTime() - t.start;
+            stagedBytes += t.stagedBytes;
+            if (calls == 1 || calls % 64 == 0) report();
+        }
+        synchronized void report() {
+            LOG.info("ONNX cumulative model={} provider={} calls={} slotAcquisitions={} swaps={} waitMs={} claimMs={} sessionRunMs={} totalMs={} stagedBytes={}",
+                    name, getResolvedInferenceProvider(), calls, acquisitions, swaps, waitNs / 1e6,
+                    claimNs / 1e6, runNs / 1e6, totalNs / 1e6, stagedBytes);
+        }
+    }
+
+    static final class Timing {
+        final long start = System.nanoTime();
+        long waitNs, claimNs, runNs, stagedBytes;
+        boolean acquire, swap;
+    }
 
     private final OrtEnvironment env;
     private final byte[] optimizedModelBytes;
@@ -219,16 +282,24 @@ public final class OnnxModel implements AutoCloseable {
 
     // Run the model with a flat float array for each named input
     public float[] run(Object[][] inputs) {
-        if (cpuSession != null) {
-            return runWithSession(cpuSession, inputs);
+        Timing t = stats == null ? null : new Timing();
+        float[] output;
+        if (cpuSession != null || gpuSession != null) {
+            output = runWithSession(cpuSession != null ? cpuSession : gpuSession, inputs, null, t);
+        } else {
+            synchronized (GPU_SLOT_LOCK) {
+                if (t != null) {
+                    t.waitNs = System.nanoTime() - t.start;
+                    t.acquire = gpuSlotHolder != this;
+                    t.swap = t.acquire && activeGpuSession != null;
+                }
+                claimGpuSlot();
+                if (t != null) t.claimNs = System.nanoTime() - t.start - t.waitNs;
+                output = runWithSession(activeGpuSession, inputs, INPUTS, t);
+            }
         }
-        if (gpuSession != null) {
-            return runWithSession(gpuSession, inputs);
-        }
-        synchronized (GPU_SLOT_LOCK) {
-            claimGpuSlot();
-            return runWithSession(activeGpuSession, inputs);
-        }
+        if (stats != null) stats.record(t);
+        return output;
     }
 
     // Convenience: run with x, noise_labels, and optional cond tensors
@@ -361,17 +432,23 @@ public final class OnnxModel implements AutoCloseable {
         }
     }
 
-    private static float[] runWithSession(OrtSession session, Object[][] inputs) {
+    static float[] runWithSession(OrtSession session, Object[][] inputs, InputArena arena, Timing t) {
         Map<String, OnnxTensor> feed = new LinkedHashMap<>();
         OrtEnvironment env = OrtEnvironment.getEnvironment();
+        if (arena != null) arena.reset();
         try {
             for (Object[] inp : inputs) {
-                feed.put((String) inp[0],
-                        OnnxTensor.createTensor(env, FloatBuffer.wrap((float[]) inp[1]), (long[]) inp[2]));
+                float[] values = (float[]) inp[1];
+                FloatBuffer buffer = arena == null ? FloatBuffer.wrap(values) : arena.stage(values);
+                if (t != null && buffer.isDirect()) t.stagedBytes += (long) values.length * Float.BYTES;
+                feed.put((String) inp[0], OnnxTensor.createTensor(env, buffer, (long[]) inp[2]));
             }
+            long start = t == null ? 0 : System.nanoTime();
             try (OrtSession.Result result = session.run(feed)) {
+                if (t != null) t.runNs = System.nanoTime() - start;
                 OnnxTensor output = (OnnxTensor) result.get(0);
                 FloatBuffer buf = output.getFloatBuffer();
+                if (arena != null) return InputArena.output(buf);
                 float[] out = new float[buf.remaining()];
                 buf.get(out);
                 return out;
@@ -379,12 +456,13 @@ public final class OnnxModel implements AutoCloseable {
         } catch (OrtException e) {
             throw new RuntimeException("ONNX inference failed", e);
         } finally {
-            for (OnnxTensor t : feed.values()) t.close();
+            for (OnnxTensor tensor : feed.values()) tensor.close();
         }
     }
 
     @Override
     public void close() {
+        if (stats != null) stats.report();
         synchronized (GPU_SLOT_LOCK) {
             if (gpuSlotHolder == this && activeGpuSession != null) {
                 try { activeGpuSession.close(); } catch (OrtException ignored) {}

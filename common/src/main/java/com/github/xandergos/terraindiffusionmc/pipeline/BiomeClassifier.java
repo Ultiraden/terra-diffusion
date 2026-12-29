@@ -4,6 +4,7 @@ import com.github.xandergos.terraindiffusionmc.catalog.BiomeCatalog;
 import com.github.xandergos.terraindiffusionmc.catalog.WorldClassificationPublication;
 import com.github.xandergos.terraindiffusionmc.catalog.BiomePalette;
 import com.github.xandergos.terraindiffusionmc.catalog.CoherentBiomeSelector;
+import java.util.concurrent.*;
 import java.util.function.Consumer;
 
 // Rule-based biome classifier port of _classify_biome in minecraft_api.py
@@ -11,14 +12,11 @@ public final class BiomeClassifier {
     // Fixed-seed noise instances (matching Python's module-level _TEMP_NOISE etc.)
     private static final FastNoiseLite TEMP_NOISE, TEMP_NOISE_FINE;
     private static final FastNoiseLite PRECIP_NOISE;
-    private static final FastNoiseLite SNOW_NOISE, SNOW_NOISE_FINE;
 
     static {
         TEMP_NOISE = makeFnl(12345, 1f/500f, 3, 2f, 0.5f);
         TEMP_NOISE_FINE = makeFnl(54321, 1f/128f, 2, 2f, 0.5f);
         PRECIP_NOISE = makeFnl(12345, 1f/500f, 5, 2f, 0.5f);
-        SNOW_NOISE = makeFnl(12345, 1f/500f, 3, 2f, 0.5f);
-        SNOW_NOISE_FINE = makeFnl(54321, 1f/128f, 2, 2f, 0.5f);
     }
 
     private static float clamp01(float value) {
@@ -119,7 +117,6 @@ public final class BiomeClassifier {
             int H,int W,float pixelSizeM,byte[] snowLayersOut,boolean[] riverMask,BiomeCatalog.Snapshot<?> catalog,
             Consumer<TerralithCatalogBridge.Diagnostics> diagnostics,BiomeDebugTrace.Tile debugTile,
             WorldClassificationPublication<B> publication,int[] indexes){
-        GenericBiomeRoutes<B> routes=publication==null?null:new GenericBiomeRoutes<>(publication.palette());
         short[] out = new short[H * W];
         for (int i = 0; i < H * W; i++) out[i] = PLAINS;
 
@@ -129,12 +126,70 @@ public final class BiomeClassifier {
             return out;
         }
 
-        // Generate Perlin noise perturbations
+        if (publication!=null && (H!=W || (W&(W-1))!=0))
+            throw new IllegalArgumentException("generic classifier requires bounded canonical square");
+        float[] slopeRatio = computeSlopeRatio(elevPadded, H, W, pixelSizeM);
         float[] tempNoise = new float[H * W];
         float[] precipNoiseFact = new float[H * W];
         float[] snowNoise = new float[H * W];
+        if (publication != null && publication.selector() != null && debugTile == null && H >= 128
+                && Integer.getInteger("ultira.classifierThreads", 1) == 2
+                && Runtime.getRuntime().availableProcessors() >= 3
+                && Thread.currentThread().getName().equals("terrain-diffusion-inference")) {
+            // Split only untraced generic tiles. Both tasks retain the canonical tile
+            // geometry, use separate selector scratch and write disjoint row ranges.
+            int split = H / 2;
+            CompletableFuture<Void> lower;
+            try {
+                lower = CompletableFuture.runAsync(() -> classifyRows(elev,climate,i0,j0,elevPadded,H,W,
+                    pixelSizeM,snowLayersOut,riverMask,catalog,diagnostics,null,publication,indexes,out,
+                    slopeRatio,tempNoise,precipNoiseFact,snowNoise,split,H), RowWorker.POOL);
+            } catch (RejectedExecutionException busy) {
+                lower = null; // No queue, no blocking on admission. Fall back to the caller.
+            }
+            if (lower != null) {
+                try {
+                    classifyRows(elev,climate,i0,j0,elevPadded,H,W,pixelSizeM,snowLayersOut,riverMask,
+                        catalog,diagnostics,null,publication,indexes,out,slopeRatio,tempNoise,precipNoiseFact,
+                        snowNoise,0,split);
+                } catch (RuntimeException | Error failure) {
+                    // Don't expose the output until all writes have stopped. Retain
+                    // row-major error precedence if both halves failed.
+                    try { lower.join(); } catch (CompletionException ignored) {}
+                    throw failure;
+                }
+                try { lower.join(); }
+                catch (CompletionException failure) {
+                    if (failure.getCause() instanceof RuntimeException e) throw e;
+                    if (failure.getCause() instanceof Error e) throw e;
+                    throw failure;
+                }
+                return out;
+            }
+        }
+        classifyRows(elev,climate,i0,j0,elevPadded,H,W,pixelSizeM,snowLayersOut,riverMask,catalog,
+            diagnostics,debugTile,publication,indexes,out,slopeRatio,tempNoise,precipNoiseFact,snowNoise,0,H);
+        return out;
+    }
 
-        for (int r = 0; r < H; r++) {
+    private static final class RowWorker {
+        static final ThreadPoolExecutor POOL = new ThreadPoolExecutor(0, 1, 20, TimeUnit.SECONDS,
+            new SynchronousQueue<>(), task -> {
+                Thread t = new Thread(task, "terrain-diffusion-classifier");
+                t.setDaemon(true);
+                t.setPriority(Thread.MIN_PRIORITY);
+                return t;
+            });
+    }
+
+    private static <B> void classifyRows(float[] elev,float[] climate,int i0,int j0,float[] elevPadded,
+            int H,int W,float pixelSizeM,byte[] snowLayersOut,boolean[] riverMask,BiomeCatalog.Snapshot<?> catalog,
+            Consumer<TerralithCatalogBridge.Diagnostics> diagnostics,BiomeDebugTrace.Tile debugTile,
+            WorldClassificationPublication<B> publication,int[] indexes,short[] out,float[] slopeRatio,
+            float[] tempNoise,float[] precipNoiseFact,float[] snowNoise,int start,int end) {
+        GenericBiomeRoutes<B> routes=publication==null?null:new GenericBiomeRoutes<>(publication.palette());
+
+        for (int r = start; r < end; r++) {
             for (int c = 0; c < W; c++) {
                 int idx = r * W + c;
                 float nx = j0 + c, ny = i0 + r;
@@ -145,21 +200,16 @@ public final class BiomeClassifier {
                 float pn = PRECIP_NOISE.GetNoise(nx, ny);
                 precipNoiseFact[idx] = 1.0f + 0.2f * pn;
 
-                float snc = SNOW_NOISE.GetNoise(nx, ny);
-                float snf = SNOW_NOISE_FINE.GetNoise(nx, ny);
-                snowNoise[idx] = 3.0f * snc + 2.0f * snf;
+                // Snow and temperature share the same seeds, frequencies and octaves.
+                snowNoise[idx] = 3.0f * tnc + 2.0f * tnf;
             }
         }
-
-        // Compute slope from padded elevation using Sobel (divide by pixelSizeM for ratio)
-        float[] slopeRatio = computeSlopeRatio(elevPadded, H, W, pixelSizeM);
 
         // Process per-pixel
         TerrainSample sample = new TerrainSample();
         boolean useTerralith = publication==null ? TerralithCompat.isActive() : routes.terralith();
         CoherentBiomeSelector<BiomePalette.Entry<B>> selector=publication==null?null:publication.selector();
         CoherentBiomeSelector<BiomePalette.Entry<B>>.Scratch scratch=selector==null?null:selector.canonicalScratch(j0,i0,W);
-        if(publication!=null && (H!=W || (W&(W-1))!=0))throw new IllegalArgumentException("generic classifier requires bounded canonical square");
         MutableSampleCatalogContext genericContext=publication==null?null:new MutableSampleCatalogContext();
         boolean catalogOnly=publication!=null&&publication.policy().catalogOnly();
         TransitionalRiverProgram rivers=publication!=null && !catalogOnly && catalog.active()?new TransitionalRiverProgram(catalog):null;
@@ -167,7 +217,7 @@ public final class BiomeClassifier {
         // A valid empty catalog is active and therefore cannot enable old gates.
         TerralithCatalogBridge bridge = publication==null && useTerralith && catalog.active() ? new TerralithCatalogBridge(catalog) : null;
 
-        for (int r = 0; r < H; r++) {
+        for (int r = start; r < end; r++) {
             for (int c = 0; c < W; c++) {
                 int idx = r * W + c;
                 float elevVal   = elev[idx];
@@ -361,7 +411,6 @@ public final class BiomeClassifier {
             }
         }
         if (bridge != null) diagnostics.accept(bridge.diagnostics());
-        return out;
     }
 
     private static byte snowDepthFor(TerrainSample s) {
