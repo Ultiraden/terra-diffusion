@@ -17,6 +17,10 @@ public final class CoherentBiomeSelector<B> {
     private static final long X_DOMAIN = 0x6a09e667f3bcc909L, Z_DOMAIN = 0xbb67ae8584caa73bL;
     private static final long JITTER_X = 0x3c6ef372fe94f82bL, JITTER_Z = 0xa54ff53a5f1d36f1L;
     private static final long LABEL = 0x510e527fade682d1L;
+    // Process-wide opt-in, captured once so reload cannot change geometry.
+    private static final boolean ENABLE_WARP = "v1".equals(System.getProperty("ultira.biomeWarp"));
+    private static final int WARP_LIMIT = 192 + 72 + 24 + 6;
+    private final boolean warp;
 
     public record Config(int spacingBlocks) {
         public Config {
@@ -44,6 +48,7 @@ public final class CoherentBiomeSelector<B> {
 
     public CoherentBiomeSelector(Snapshot<B> snapshot, long worldSeed, Config config) {
         this.active = snapshot.active(); this.worldSeed = worldSeed; this.config = Objects.requireNonNull(config);
+        this.warp = ENABLE_WARP && config.spacingBlocks() == DEFAULT_SPACING;
         List<Candidate<B>> ordered = new ArrayList<>(snapshot.entries());
         ordered.sort(Comparator.comparing(c -> c.definition().id()));
         this.candidates = List.copyOf(ordered);
@@ -118,8 +123,9 @@ public final class CoherentBiomeSelector<B> {
                 throw new IllegalArgumentException("invalid supported world rectangle");
             this.minX=minX;this.minZ=minZ;this.maxX=maxX;this.maxZ=maxZ;
             int h=config.spacingBlocks();
-            firstCellX=Math.floorDiv(minX,h)-1;firstCellZ=Math.floorDiv(minZ,h)-1;
-            long width=Math.floorDiv(maxX-1,h)-firstCellX+2, height=Math.floorDiv(maxZ-1,h)-firstCellZ+2;
+            int pad = warp ? WARP_LIMIT : 0;
+            firstCellX=Math.floorDiv(minX-pad,h)-1;firstCellZ=Math.floorDiv(minZ-pad,h)-1;
+            long width=Math.floorDiv(maxX-1+pad,h)-firstCellX+2, height=Math.floorDiv(maxZ-1+pad,h)-firstCellZ+2;
             if (width>MAX_SCRATCH_SITES || height>MAX_SCRATCH_SITES || width*height>MAX_SCRATCH_SITES)
                 throw new IllegalArgumentException("scratch exceeds fixed site budget; split the rectangle");
             nx=(int)width;nz=(int)height;
@@ -144,11 +150,11 @@ public final class CoherentBiomeSelector<B> {
         /** Explicit snapshot only; callers must not allocate one per ordinary column. */
         public Decision decision() {
             int x=selectedSite%nx,z=selectedSite/nx;
-            return new Decision(ALGORITHM,new Site(firstCellX+x,firstCellZ+z,siteX[selectedSite],siteZ[selectedSite],labels[selectedSite]),priority,fallback,retainedCount,total,collapsed,belowResolution,weightScaleExponent,noMatch);
+            return new Decision(warp ? "cellular-v1+warp-v1" : ALGORITHM,new Site(firstCellX+x,firstCellZ+z,siteX[selectedSite],siteZ[selectedSite],labels[selectedSite]),priority,fallback,retainedCount,total,collapsed,belowResolution,weightScaleExponent,noMatch);
         }
     }
 
-    /** No per-column objects, hashes, streams or registry calls. Null is a typed scratch no-match. */
+    /** No per-column objects, streams or registry calls. Null is a typed scratch no-match. */
     public Candidate<B> select(BiomeCatalogFilter.Context context,long x,long z,Scratch s) {
         Objects.requireNonNull(context);
         if (s.owner!=this) throw new IllegalArgumentException("scratch belongs to another selector");
@@ -197,8 +203,33 @@ public final class CoherentBiomeSelector<B> {
         double target=quantile*total;
         return target<total?target:Math.nextDown(total);
     }
-    private void nearest(long x,long z,Scratch s) {
-        int h=config.spacingBlocks();long cx=Math.floorDiv(x,h),cz=Math.floorDiv(z,h);
+    // Rotated, smooth value noise on absolute coordinates. Only the position
+    // used to query the site changes. Local eligibility always sees real terrain.
+    static double offset(long seed, long x, long z) {
+        double u = (3*x + 4*z) * 0.2, v = (4*x - 3*z) * 0.2;
+        return 192 * noise(seed, u/1536, v/1536)
+             + 72 * noise(seed ^ X_DOMAIN, x/480.0, z/480.0)
+             + 24 * noise(seed ^ Z_DOMAIN, u/128, v/128)
+             + 6 * noise(seed ^ LABEL, x/36.0, z/36.0);
+    }
+    private static double noise(long seed, double x, double z) {
+        long ix = (long)Math.floor(x), iz = (long)Math.floor(z);
+        double tx = x-ix, tz = z-iz;
+        tx = tx*tx*(3-2*tx);
+        tz = tz*tz*(3-2*tz);
+        long corner = seed + ix*X_DOMAIN + iz*Z_DOMAIN;
+        double a = uniform(mix64(corner)), b = uniform(mix64(corner+X_DOMAIN));
+        double c = uniform(mix64(corner+Z_DOMAIN)), d = uniform(mix64(corner+Z_DOMAIN+X_DOMAIN));
+        double top = a+(b-a)*tx, bottom = c+(d-c)*tx;
+        return 2*(top+(bottom-top)*tz)-1;
+    }
+    private void nearest(long blockX,long blockZ,Scratch s) {
+        double x=blockX, z=blockZ;
+        if (warp) {
+            x += offset(worldSeed ^ JITTER_X, blockX, blockZ);
+            z += offset(worldSeed ^ JITTER_Z, blockX, blockZ);
+        }
+        int h=config.spacingBlocks();long cx=Math.floorDiv((long)Math.floor(x),h),cz=Math.floorDiv((long)Math.floor(z),h);
         double best=Double.POSITIVE_INFINITY;long bestX=Long.MAX_VALUE,bestZ=Long.MAX_VALUE;
         for (long iz=cz-1;iz<=cz+1;iz++) for(long ix=cx-1;ix<=cx+1;ix++) {
             int index=(int)(iz-s.firstCellZ)*s.nx+(int)(ix-s.firstCellX);
