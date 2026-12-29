@@ -46,3 +46,25 @@ OnnxBuffersTest passed seven CPU execution cases on ORT 1.20.0. Actual
 CUDA throughput, peak VRAM, server tick latency and regenerated chunk
 throughput still need isolated tests. Do not use cache-only trials to
 measure GPU changes.
+
+## Offline column cache trial
+
+-Dterradiff.cacheCaveColumns=true enables a 256-slot worker-local cache
+for repeated DeepCaverns X/Z lookups. Full coordinates and generation
+must match. Default off. The build script checks 199,680 density/fluid
+pairs including collisions and reseeding. One synthetic replay measured
+494 ms original, 484 ms disabled and 18 ms enabled.
+
+Two stopped-copy trials each regenerated the same 70 missing chunks
+with three logical processors, two classifier threads and reusable ONNX
+staging enabled. Chunky elapsed time fell from 327 s to 109 s when this
+cache and the separate Abyssia horizontal cache were both enabled.
+Startup, selection and verification are excluded. ShiftedDensity appeared
+in 9,239 of 17,591 execution samples before and 204 of 4,694 after.
+DeepCaverns appeared in 3,692 and 264 respectively. Stack counts overlap.
+Calibration varied between trials. Individual effects are unmeasured.
+
+Surface heights and biome cells agreed. 2,275 of 44,154,880 block states
+differed at Y >= -192, including stone and ore placement. Further controls
+are needed. No new inference windows were observed. CUDA throughput and
+gameplay impact remain unmeasured. Keep off the live server.

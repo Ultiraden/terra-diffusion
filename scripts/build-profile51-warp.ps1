@@ -16,7 +16,7 @@ $main = 'com.github.xandergos.terraindiffusionmc.catalog.WarpGeometryTest'
 $sep = [IO.Path]::PathSeparator
 New-Item -ItemType Directory -Path $out | Out-Null
 $pipeline = 'java/com/github/xandergos/terraindiffusionmc/pipeline'
-$shore = 'TerrainSample','BiomeClassifier','SampleCatalogContext','MutableSampleCatalogContext' |
+$shore = 'TerrainSample','BiomeClassifier','SampleCatalogContext','MutableSampleCatalogContext','DeepCaverns' |
     ForEach-Object { "$root/common/src/main/$pipeline/$_.java" }
 & javac --release 21 -proc:none -classpath $baseJar -d $classes "$root/common/src/main/$catalog/CoherentBiomeSelector.java" @shore
 if ($LASTEXITCODE) { throw 'Selector compilation failed.' }
@@ -35,6 +35,16 @@ if ($Slf4jJar) {
 Copy-Item -LiteralPath $baseJar -Destination $patched
 & jar --update --file $patched -C $classes .
 if ($LASTEXITCODE) { throw 'Class overlay failed.' }
+& javac --release 21 -proc:none -classpath $patched -d $tests "$root/common/src/test/$pipeline/CaveColumnsTest.java"
+if ($LASTEXITCODE) { throw 'Cave test compilation failed.' }
+$caveTest = 'com.github.xandergos.terraindiffusionmc.pipeline.CaveColumnsTest'
+$fixture = Join-Path $out 'caves.bin'
+& java -Xmx128m -classpath "$tests$sep$baseJar" $caveTest record $fixture
+if ($LASTEXITCODE) { throw 'Cave reference failed.' }
+foreach ($setting in 'false','true') {
+    & java -Xmx128m "-Dterradiff.cacheCaveColumns=$setting" -classpath "$tests$sep$patched" $caveTest check $fixture
+    if ($LASTEXITCODE) { throw "Cave comparison failed with cache=$setting." }
+}
 if ($Slf4jJar) {
     $cp = "$patched$sep$ort$sep$slf"
     & javac --release 21 -proc:none -classpath $cp -d $tests "$root/common/src/test/$pipeline/OnnxBuffersTest.java" "$root/common/src/test/$pipeline/ClassifierRowsTest.java"

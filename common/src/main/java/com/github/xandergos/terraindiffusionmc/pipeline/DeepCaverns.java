@@ -89,6 +89,10 @@ public final class DeepCaverns {
     private static volatile int GEN;
 
     private static final ThreadLocal<Col> COL = ThreadLocal.withInitial(Col::new);
+    // Chunk fills revisit the same horizontal cells at different heights.
+    // No position or noise state is shared between terrain workers.
+    private static final ThreadLocal<Col[]> COLUMNS = Boolean.getBoolean("terradiff.cacheCaveColumns")
+            ? ThreadLocal.withInitial(() -> new Col[256]) : null;
 
     static {
         setSeed(0L);
@@ -137,11 +141,18 @@ public final class DeepCaverns {
     }
 
     private static Col column(int x, int z) {
-        Col c = COL.get();
-        if (c.x == x && c.z == z && c.gen == GEN) return c;
-        c.gen = GEN;
-        c.x = x;
-        c.z = z;
+        Col c;
+        if (COLUMNS == null) {
+            c = COL.get();
+        } else {
+            Col[] slots = COLUMNS.get();
+            int slot = (x & 15) | ((z & 15) << 4);
+            c = slots[slot];
+            if (c == null) slots[slot] = c = new Col();
+        }
+        int generation = GEN;
+        if (c.x == x && c.z == z && c.gen == generation) return c;
+        c.gen = -1;
 
         float fx = x, fz = z;
         c.bias = region.GetNoise(fx, fz) * REGION_BIAS;
@@ -168,6 +179,9 @@ public final class DeepCaverns {
             c.ca[i] = chimA.GetNoise(fx, sy, fz);
             c.cb[i] = chimB.GetNoise(fx, sy, fz);
         }
+        c.x = x;
+        c.z = z;
+        c.gen = generation;
         return c;
     }
 
