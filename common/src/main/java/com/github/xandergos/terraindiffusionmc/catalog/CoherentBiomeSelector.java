@@ -18,9 +18,51 @@ public final class CoherentBiomeSelector<B> {
     private static final long JITTER_X = 0x3c6ef372fe94f82bL, JITTER_Z = 0xa54ff53a5f1d36f1L;
     private static final long LABEL = 0x510e527fade682d1L;
     // Process-wide opt-in, captured once so reload cannot change geometry.
-    private static final boolean ENABLE_WARP = "v1".equals(System.getProperty("ultira.biomeWarp"));
+    private static final String WARP_MODE = System.getProperty("ultira.biomeWarp", "off");
+    private static final WarpRect RECT = WarpRect.parse(WARP_MODE, System.getProperty("ultira.biomeWarpRect"));
+    private static final boolean ENABLE_WARP = RECT != null || "v1".equals(WARP_MODE);
     private static final int WARP_LIMIT = 192 + 72 + 24 + 6;
     private final boolean warp;
+
+    /** Half-open bounds in world blocks. Each ramp has exactly ramp fractional samples. */
+    record WarpRect(int minX, int minZ, int maxX, int maxZ, int buffer, int ramp) {
+        WarpRect {
+            long margin = (long)buffer + ramp;
+            if (buffer < 0 || ramp < 1 || minX < -WORLD_LIMIT || minZ < -WORLD_LIMIT
+                    || maxX > WORLD_LIMIT+1 || maxZ > WORLD_LIMIT+1
+                    || (long)maxX-minX <= 2*margin || (long)maxZ-minZ <= 2*margin)
+                throw new IllegalArgumentException("Invalid ultira.biomeWarpRect bounds, buffer or ramp; need a full-strength interior");
+        }
+
+        static WarpRect parse(String mode, String value) {
+            if (!"rect-v1".equals(mode)) {
+                if (value != null) throw new IllegalArgumentException("ultira.biomeWarpRect requires ultira.biomeWarp=rect-v1");
+                return null;
+            }
+            String[] fields = value == null ? new String[0] : value.split(",", -1);
+            if (fields.length != 6)
+                throw new IllegalArgumentException("Expected ultira.biomeWarpRect=minX,minZ,maxXExclusive,maxZExclusive,buffer,ramp");
+            int[] v = new int[6];
+            for (int i=0; i<v.length; i++) v[i] = Integer.parseInt(fields[i].strip());
+            return new WarpRect(v[0],v[1],v[2],v[3],v[4],v[5]);
+        }
+
+        boolean overlaps(long x0, long z0, long x1, long z1) {
+            return x1 > minX+buffer && z1 > minZ+buffer && x0 < maxX-buffer && z0 < maxZ-buffer;
+        }
+
+        double weight(long x, long z) {
+            // Independent smoothsteps avoid a diagonal crease where edge distances tie.
+            return fade(Math.min(x-minX, maxX-1L-x)) * fade(Math.min(z-minZ, maxZ-1L-z));
+        }
+
+        private double fade(long distance) {
+            if (distance < buffer) return 0;
+            if (distance >= buffer+ramp) return 1;
+            double t = (distance-buffer+1)/(ramp+1.0);
+            return t*t*(3-2*t);
+        }
+    }
 
     public record Config(int spacingBlocks) {
         public Config {
@@ -114,7 +156,7 @@ public final class CoherentBiomeSelector<B> {
         private final int[] evaluatedEpoch,retained;
         private final byte[] admitted;
         private int epoch,selectedSite,retainedCount,priority,collapsed,belowResolution,weightScaleExponent;
-        private boolean fallback;
+        private boolean fallback, displaced;
         private double total;
         private NoMatch noMatch=NoMatch.NO_ELIGIBLE_POSITIVE_CANDIDATE;
         private long programEvaluations,distanceEvaluations;
@@ -123,7 +165,7 @@ public final class CoherentBiomeSelector<B> {
                 throw new IllegalArgumentException("invalid supported world rectangle");
             this.minX=minX;this.minZ=minZ;this.maxX=maxX;this.maxZ=maxZ;
             int h=config.spacingBlocks();
-            int pad = warp ? WARP_LIMIT : 0;
+            int pad = warp && (RECT == null || RECT.overlaps(minX,minZ,maxX,maxZ)) ? WARP_LIMIT : 0;
             firstCellX=Math.floorDiv(minX-pad,h)-1;firstCellZ=Math.floorDiv(minZ-pad,h)-1;
             long width=Math.floorDiv(maxX-1+pad,h)-firstCellX+2, height=Math.floorDiv(maxZ-1+pad,h)-firstCellZ+2;
             if (width>MAX_SCRATCH_SITES || height>MAX_SCRATCH_SITES || width*height>MAX_SCRATCH_SITES)
@@ -150,7 +192,8 @@ public final class CoherentBiomeSelector<B> {
         /** Explicit snapshot only; callers must not allocate one per ordinary column. */
         public Decision decision() {
             int x=selectedSite%nx,z=selectedSite/nx;
-            return new Decision(warp ? "cellular-v1+warp-v1" : ALGORITHM,new Site(firstCellX+x,firstCellZ+z,siteX[selectedSite],siteZ[selectedSite],labels[selectedSite]),priority,fallback,retainedCount,total,collapsed,belowResolution,weightScaleExponent,noMatch);
+            String algorithm = !displaced ? ALGORITHM : RECT == null ? "cellular-v1+warp-v1" : "cellular-v1+warp-rect-v1";
+            return new Decision(algorithm,new Site(firstCellX+x,firstCellZ+z,siteX[selectedSite],siteZ[selectedSite],labels[selectedSite]),priority,fallback,retainedCount,total,collapsed,belowResolution,weightScaleExponent,noMatch);
         }
     }
 
@@ -225,9 +268,11 @@ public final class CoherentBiomeSelector<B> {
     }
     private void nearest(long blockX,long blockZ,Scratch s) {
         double x=blockX, z=blockZ;
-        if (warp) {
-            x += offset(worldSeed ^ JITTER_X, blockX, blockZ);
-            z += offset(worldSeed ^ JITTER_Z, blockX, blockZ);
+        double weight = !warp ? 0 : RECT == null ? 1 : RECT.weight(blockX,blockZ);
+        s.displaced = weight > 0;
+        if (s.displaced) {
+            x += weight * offset(worldSeed ^ JITTER_X, blockX, blockZ);
+            z += weight * offset(worldSeed ^ JITTER_Z, blockX, blockZ);
         }
         int h=config.spacingBlocks();long cx=Math.floorDiv((long)Math.floor(x),h),cz=Math.floorDiv((long)Math.floor(z),h);
         double best=Double.POSITIVE_INFINITY;long bestX=Long.MAX_VALUE,bestZ=Long.MAX_VALUE;
