@@ -21,6 +21,8 @@ public final class CoherentBiomeSelector<B> {
     private static final String WARP_MODE = System.getProperty("ultira.biomeWarp", "off");
     private static final WarpRect RECT = WarpRect.parse(WARP_MODE, System.getProperty("ultira.biomeWarpRect"));
     private static final boolean ENABLE_WARP = RECT != null || "v1".equals(WARP_MODE);
+    private static final boolean FLOW = "rect-flow-v1".equals(WARP_MODE);
+    private static final int FLOW_STEPS = 8;
     private static final int WARP_LIMIT = 192 + 72 + 24 + 6;
     private final boolean warp;
 
@@ -35,8 +37,8 @@ public final class CoherentBiomeSelector<B> {
         }
 
         static WarpRect parse(String mode, String value) {
-            if (!"rect-v1".equals(mode)) {
-                if (value != null) throw new IllegalArgumentException("ultira.biomeWarpRect requires ultira.biomeWarp=rect-v1");
+            if (!"rect-v1".equals(mode) && !"rect-flow-v1".equals(mode)) {
+                if (value != null) throw new IllegalArgumentException("ultira.biomeWarpRect requires rect-v1 or rect-flow-v1");
                 return null;
             }
             String[] fields = value == null ? new String[0] : value.split(",", -1);
@@ -61,6 +63,35 @@ public final class CoherentBiomeSelector<B> {
             if (distance >= buffer+ramp) return 1;
             double t = (distance-buffer+1)/(ramp+1.0);
             return t*t*(3-2*t);
+        }
+
+        private double edge(double distance) {
+            double t = (distance-buffer)/ramp;
+            if (t <= 0) return 0;
+            if (t >= 1) return 1;
+            return t*t*(3-2*t);
+        }
+
+        // Half-open block bounds surround the sampled block centers.
+        double flowWeight(double x, double z) {
+            return edge(Math.min(x+0.5-minX, maxX-(x+0.5)))
+                 * edge(Math.min(z+0.5-minZ, maxZ-(z+0.5)));
+        }
+
+        // Per-step displacement has Lipschitz constant < 0.65. See docs/profile51-warp.md.
+        // Evaluate both components at the same position, then advance simultaneously.
+        void flow(long seed, double x, double z, double[] out) {
+            double cap = 0.65*ramp;
+            for (int step=0; step<FLOW_STEPS; step++) {
+                double weight = flowWeight(x,z);
+                if (weight == 0) break;
+                double vx = offset(seed ^ JITTER_X,x,z), vz = offset(seed ^ JITTER_Z,x,z);
+                double scale = weight / (FLOW_STEPS * Math.sqrt(1 + (vx*vx + vz*vz)/(cap*cap)));
+                x += scale*vx;
+                z += scale*vz;
+            }
+            out[0] = x;
+            out[1] = z;
         }
     }
 
@@ -153,6 +184,7 @@ public final class CoherentBiomeSelector<B> {
         private final long minX,minZ,maxX,maxZ,firstCellX,firstCellZ;
         private final int nx,nz;
         private final double[] siteX,siteZ,labels;
+        private final double[] flowPoint = FLOW ? new double[2] : null;
         private final int[] evaluatedEpoch,retained;
         private final byte[] admitted;
         private int epoch,selectedSite,retainedCount,priority,collapsed,belowResolution,weightScaleExponent;
@@ -192,7 +224,8 @@ public final class CoherentBiomeSelector<B> {
         /** Explicit snapshot only; callers must not allocate one per ordinary column. */
         public Decision decision() {
             int x=selectedSite%nx,z=selectedSite/nx;
-            String algorithm = !displaced ? ALGORITHM : RECT == null ? "cellular-v1+warp-v1" : "cellular-v1+warp-rect-v1";
+            String algorithm = !displaced ? ALGORITHM : FLOW ? "cellular-v1+warp-rect-flow-v1"
+                : RECT == null ? "cellular-v1+warp-v1" : "cellular-v1+warp-rect-v1";
             return new Decision(algorithm,new Site(firstCellX+x,firstCellZ+z,siteX[selectedSite],siteZ[selectedSite],labels[selectedSite]),priority,fallback,retainedCount,total,collapsed,belowResolution,weightScaleExponent,noMatch);
         }
     }
@@ -249,6 +282,9 @@ public final class CoherentBiomeSelector<B> {
     // Rotated, smooth value noise on absolute coordinates. Only the position
     // used to query the site changes. Local eligibility always sees real terrain.
     static double offset(long seed, long x, long z) {
+        return offset(seed,(double)x,(double)z);
+    }
+    private static double offset(long seed, double x, double z) {
         double u = (3*x + 4*z) * 0.2, v = (4*x - 3*z) * 0.2;
         return 192 * noise(seed, u/1536, v/1536)
              + 72 * noise(seed ^ X_DOMAIN, x/480.0, z/480.0)
@@ -270,7 +306,11 @@ public final class CoherentBiomeSelector<B> {
         double x=blockX, z=blockZ;
         double weight = !warp ? 0 : RECT == null ? 1 : RECT.weight(blockX,blockZ);
         s.displaced = weight > 0;
-        if (s.displaced) {
+        if (s.displaced && FLOW) {
+            RECT.flow(worldSeed,x,z,s.flowPoint);
+            x=s.flowPoint[0];
+            z=s.flowPoint[1];
+        } else if (s.displaced) {
             x += weight * offset(worldSeed ^ JITTER_X, blockX, blockZ);
             z += weight * offset(worldSeed ^ JITTER_Z, blockX, blockZ);
         }

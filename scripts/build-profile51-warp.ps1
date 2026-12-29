@@ -28,6 +28,8 @@ foreach ($inputJar in @($baseJar, $patched)) {
 }
 & java -Xmx512m '-Dultira.biomeWarp=v1' -classpath "$tests$sep$patched" $main
 if ($LASTEXITCODE) { throw 'Warp check failed.' }
-& java -Xmx256m '-Dultira.biomeWarp=rect-v1' '-Dultira.biomeWarpRect=-96,-80,96,112,16,31' -classpath "$tests$sep$patched" com.github.xandergos.terraindiffusionmc.catalog.WarpRectTest
-if ($LASTEXITCODE) { throw 'Rectangle check failed.' }
+foreach ($mode in 'rect-v1','rect-flow-v1') {
+    & java -Xmx256m "-Dultira.biomeWarp=$mode" '-Dultira.biomeWarpRect=-96,-80,96,112,16,31' -classpath "$tests$sep$patched" com.github.xandergos.terraindiffusionmc.catalog.WarpRectTest
+    if ($LASTEXITCODE) { throw "Rectangle check failed for $mode." }
+}
 Get-FileHash -LiteralPath $patched -Algorithm SHA256 | Format-List Path,Hash

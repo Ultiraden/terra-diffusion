@@ -41,6 +41,52 @@ generation, protect player data, or contain terrain features that span chunks.
 Generation order, structures, tree placement and neighboring writes still
 need separate validation.
 
+## Rectangular flow
+
+Use this opt-in mode to avoid folding the site field across a short ramp.
+The rectangle uses the same six fields as above. For example, use the
+following JVM arguments with a synthetic six-chunk square.
+
+    -Dultira.biomeWarp=rect-flow-v1 -Dultira.biomeWarpRect=-48,-48,48,48,8,32
+
+The selector reports `cellular-v1+warp-rect-flow-v1` at active columns.
+The outer eight blocks in this example keep their original site queries.
+The flow takes eight simultaneous X/Z steps. Each step evaluates the
+noise at the current fractional position and the smooth edge weight at
+its block center. The weight on each axis uses the distance from that
+center to the inner edge of the buffer divided by the ramp width, clamped
+to [0,1] and smoothed with the cubic above. Both weights multiply.
+
+For ramp width R and velocity vector v, the smooth speed limiter returns
+`v / sqrt(1 + |v|² / (0.65 R)²)`. The total path length is at most 0.65 R
+blocks, and displacement is bounded by 294 blocks on each axis. At R = 32
+the path can travel up to 20.8 blocks. A pilot with all original boundaries
+inside the buffer or near the start of the ramp may show no visible change.
+Active columns pay for up to eight noise evaluations per axis.
+
+### Why each flow step preserves orientation
+
+On a unit noise grid, either partial derivative of scalar value noise is
+bounded by 3 because the sample range spans 2 and the maximum cubic slope
+is 1.5. Grid rotation preserves Euclidean lengths. For two components the
+field's Jacobian norm is at most
+`6 (192/1536 + 72/480 + 24/128 + 6/36) = 3.775`.
+The radial speed limiter has derivative norm at most one. The edge
+weight gradient is bounded by `1.5 sqrt(2) / R`, so the displacement
+in one step has Lipschitz constant at most
+`(3.775 + 0.65 × 1.5 sqrt(2)) / 8 < 0.65`.
+Adding this displacement to the identity keeps distinct points apart
+and the Jacobian determinant positive. Composing the eight steps preserves
+these properties in continuous arithmetic. Points in the fixed exterior
+cannot collide with interior points.
+
+This argument covers the continuous sampling map. Discrete biome storage,
+local climate filters, terrain, and rounding can still produce isolated
+patches. Inspect the regenerated biome grid and edge crossings separately.
+The offline tests check negative coordinates, tile alignment, unchanged
+exterior, bounded displacement and numerical orientation at fractional
+locations across several ramp widths.
+
 ## Build and test on Java 21
 
 From the repository root in PowerShell, run
@@ -51,7 +97,7 @@ The script checks the input SHA-256, builds the selector classes against the
 actual deployment, and updates a private copy under a fresh build directory.
 This retains downstream ocean and river code absent from this source tree.
 It runs the same synthetic tests against the input, disabled overlay and
-enabled overlay, then checks rectangular mode before printing the output path
+enabled overlay, then checks both rectangular modes before printing the output path
 and digest. The JAR update
 includes build timestamps, so compare the class payload when validating a
 separate rebuild. Keep a single copy in the test server's mods directory.
