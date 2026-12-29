@@ -16,6 +16,10 @@ public record SampleCatalogContext(Environment environment, float temperature, f
             | (s.treesForest ? 8 : 0) | (s.treesDense ? 16 : 0) | (s.treesRainforest ? 32 : 0)
             | (s.barren ? 64 : 0) | (s.tooArid ? 128 : 0) | (s.tooCold ? 256 : 0)
             | (s.slopeMedium ? 512 : 0) | (s.slopeBare ? 1024 : 0);
+        if (s.coast != null) {
+            flags |= COAST_KNOWN;
+            if (s.coast) flags |= 1 << Predicate.coast.ordinal();
+        }
         // Preserve both source f32 arithmetic stages before promotion by numeric().
         float summer = s.temp + 1.414f * s.tStd;
         return new SampleCatalogContext(environment, s.temp, s.precip, s.tStd, s.pCV, s.elev,
@@ -41,11 +45,13 @@ public record SampleCatalogContext(Environment environment, float temperature, f
             case physical_bathymetry_m, water_depth_blocks -> Double.NaN;
         };
     }
+    private static final int COAST_KNOWN = 1 << 30;
     public Optional<Boolean> state(Predicate predicate) {
-        if (predicate == Predicate.coast || predicate == Predicate.submerged) return Optional.empty();
-        return Optional.of((flags & (1 << predicate.ordinal())) != 0);
+        int code = stateCode(predicate);
+        return code < 0 ? Optional.empty() : Optional.of(code == 1);
     }
     public int stateCode(Predicate predicate) {
-        return predicate == Predicate.coast || predicate == Predicate.submerged ? -1 : (flags >>> predicate.ordinal()) & 1;
+        if (predicate == Predicate.submerged || (predicate == Predicate.coast && (flags & COAST_KNOWN) == 0)) return -1;
+        return (flags >>> predicate.ordinal()) & 1;
     }
 }

@@ -29,7 +29,9 @@ public final class MutableSampleCatalogContext implements BiomeCatalogFilter.Con
             case has_snow -> s.hasSnow?1:0;case trees_none -> s.treesNone?1:0;case trees_sparse -> s.treesSparse?1:0;
             case trees_forest -> s.treesForest?1:0;case trees_dense -> s.treesDense?1:0;case trees_rainforest -> s.treesRainforest?1:0;
             case barren -> s.barren?1:0;case too_arid -> s.tooArid?1:0;case too_cold -> s.tooCold?1:0;
-            case slope_medium -> s.slopeMedium?1:0;case slope_bare -> s.slopeBare?1:0;case coast,submerged -> -1;
+            case slope_medium -> s.slopeMedium?1:0;case slope_bare -> s.slopeBare?1:0;
+            case coast -> s.coast == null ? -1 : s.coast ? 1 : 0;
+            case submerged -> -1;
         };
     }
 }

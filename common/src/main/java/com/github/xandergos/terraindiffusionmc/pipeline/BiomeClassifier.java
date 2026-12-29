@@ -280,6 +280,8 @@ public final class BiomeClassifier {
                 sample.slopeBare = slopeBare;
                 sample.hasSnow = hasSnow;
                 sample.isOcean = isOcean;
+                sample.coast = elevVal >= 0f && (riverMask == null || !riverMask[idx])
+                        && TerrainSample.touchesOcean(elevPadded, W, r, c);
                 sample.mountains = mountains;
                 sample.lowland = lowland;
                 sample.frozen = frozen;

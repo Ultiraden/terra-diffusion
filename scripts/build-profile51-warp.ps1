@@ -15,7 +15,10 @@ $catalog = 'java/com/github/xandergos/terraindiffusionmc/catalog'
 $main = 'com.github.xandergos.terraindiffusionmc.catalog.WarpGeometryTest'
 $sep = [IO.Path]::PathSeparator
 New-Item -ItemType Directory -Path $out | Out-Null
-& javac --release 21 -proc:none -classpath $baseJar -d $classes "$root/common/src/main/$catalog/CoherentBiomeSelector.java"
+$pipeline = 'java/com/github/xandergos/terraindiffusionmc/pipeline'
+$shore = 'TerrainSample','BiomeClassifier','SampleCatalogContext','MutableSampleCatalogContext' |
+    ForEach-Object { "$root/common/src/main/$pipeline/$_.java" }
+& javac --release 21 -proc:none -classpath $baseJar -d $classes "$root/common/src/main/$catalog/CoherentBiomeSelector.java" @shore
 if ($LASTEXITCODE) { throw 'Selector compilation failed.' }
 Copy-Item -LiteralPath $baseJar -Destination $patched
 & jar --update --file $patched -C $classes .
