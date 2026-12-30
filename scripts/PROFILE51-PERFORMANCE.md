@@ -68,3 +68,36 @@ Surface heights and biome cells agreed. 2,275 of 44,154,880 block states
 differed at Y >= -192, including stone and ore placement. Further controls
 are needed. No new inference windows were observed. CUDA throughput and
 gameplay impact remain unmeasured. Keep off the live server.
+
+## Phase 2 runtime decision
+
+Keep the acceleration flags off during gameplay. Ten independent server
+boots regenerated the same 70 missing chunks each, at idle priority with
+three logical processors and a 15 GiB heap. The tick probe recorded
+NeoForge pre/post elapsed times in memory and flushed at shutdown.
+There were no players. Startup, cloning and staging are excluded.
+
+| Cache | Seconds for each generation run | p95 tick ms | p99 tick ms |
+| --- | --- | --- | --- |
+| Neither | 345.1 / 340.8 / 333.5 | 5.84 / 4.97 / 5.12 | 14.15 / 13.17 / 12.77 |
+| Cave | 284.0 / 280.2 | 4.81 / 5.05 | 11.33 / 8.22 |
+| Abyssia | 170.2 / 170.1 | 5.23 / 5.75 | 8.39 / 10.17 |
+| Both | 152.2 / 123.5 / 104.9 | 15.79 / 5.78 / 6.25 | 72.71 / 10.51 / 16.52 |
+
+The last combined run alone used two classifier threads. All other trials
+used one. Reusable GPU buffers were disabled. Stream calibration varied.
+The combined configuration family missed the 5% regression goal for
+median p95 and p99 and had one 5.96 s tick. The cause is unresolved.
+This is a generation stress test. It does not establish live latency or
+a causal attribution to a particular cache.
+
+Thirteen comparisons found zero biome differences. The two consecutive
+control pairs differed in 28,253 and 41,988 block states. Matched
+control/combined comparisons differed in 56,424, 41,001 and 32,160.
+Generated blocks are not reproducible enough to infer exact equivalence.
+
+An isolated CUDA coarse-model test using seeded input matched all
+393,216 output floats across 16 pairs. Median host overhead fell from
+0.408 to 0.206 ms, but median total time changed from 7.78 to 7.70 ms
+while mean time increased. GPU utilization sampling was too short for an
+occupancy claim. Full cold terrain pipeline throughput remains unknown.
