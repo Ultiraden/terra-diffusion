@@ -22,6 +22,7 @@ public final class CoherentBiomeSelector<B> {
     private static final WarpRect RECT = WarpRect.parse(WARP_MODE, System.getProperty("ultira.biomeWarpRect"));
     private static final boolean ENABLE_WARP = RECT != null || "v1".equals(WARP_MODE);
     private static final boolean FLOW = "rect-flow-v1".equals(WARP_MODE);
+    private static final boolean OCEAN_BLEND = Boolean.getBoolean("ultira.oceanBlend");
     private static final int FLOW_STEPS = 8;
     private static final int WARP_LIMIT = 192 + 72 + 24 + 6;
     private final boolean warp;
@@ -188,7 +189,7 @@ public final class CoherentBiomeSelector<B> {
         private final int[] evaluatedEpoch,retained;
         private final byte[] admitted;
         private int epoch,selectedSite,retainedCount,priority,collapsed,belowResolution,weightScaleExponent;
-        private boolean fallback, displaced;
+        private boolean fallback, displaced, blended;
         private double total;
         private NoMatch noMatch=NoMatch.NO_ELIGIBLE_POSITIVE_CANDIDATE;
         private long programEvaluations,distanceEvaluations;
@@ -226,6 +227,7 @@ public final class CoherentBiomeSelector<B> {
             int x=selectedSite%nx,z=selectedSite/nx;
             String algorithm = !displaced ? ALGORITHM : FLOW ? "cellular-v1+warp-rect-flow-v1"
                 : RECT == null ? "cellular-v1+warp-v1" : "cellular-v1+warp-rect-v1";
+            if (blended) algorithm += "+ocean-v1";
             return new Decision(algorithm,new Site(firstCellX+x,firstCellZ+z,siteX[selectedSite],siteZ[selectedSite],labels[selectedSite]),priority,fallback,retainedCount,total,collapsed,belowResolution,weightScaleExponent,noMatch);
         }
     }
@@ -236,7 +238,7 @@ public final class CoherentBiomeSelector<B> {
         if (s.owner!=this) throw new IllegalArgumentException("scratch belongs to another selector");
         if (x<s.minX || x>=s.maxX || z<s.minZ || z>=s.maxZ) throw new IllegalArgumentException("point outside scratch");
         s.retainedCount=0;s.total=0;s.collapsed=0;s.belowResolution=0;s.priority=0;s.fallback=false;s.weightScaleExponent=0;
-        nearest(x,z,s);
+        nearest(x,z,s,OCEAN_BLEND && context.environment() == Environment.ocean);
         if (!active) { s.noMatch=NoMatch.INACTIVE_CATALOG; return null; }
         if (s.epoch==Integer.MAX_VALUE) { Arrays.fill(s.evaluatedEpoch,0);s.epoch=0; }
         s.epoch++;
@@ -302,7 +304,13 @@ public final class CoherentBiomeSelector<B> {
         double top = a+(b-a)*tx, bottom = c+(d-c)*tx;
         return 2*(top+(bottom-top)*tz)-1;
     }
-    private void nearest(long blockX,long blockZ,Scratch s) {
+    private static double oceanOffset(long seed, double x, double z) {
+        double u = (3*x + 4*z)*0.2, v = (4*x - 3*z)*0.2;
+        return 96*noise(seed,u/144,v/144) + 56*noise(seed ^ LABEL,x/48,z/48)
+             + 24*noise(seed ^ JITTER_X,u/16,v/16);
+    }
+    private void nearest(long blockX,long blockZ,Scratch s,boolean ocean) {
+        s.blended = false;
         double x=blockX, z=blockZ;
         double weight = !warp ? 0 : RECT == null ? 1 : RECT.weight(blockX,blockZ);
         s.displaced = weight > 0;
@@ -310,6 +318,13 @@ public final class CoherentBiomeSelector<B> {
             RECT.flow(worldSeed,x,z,s.flowPoint);
             x=s.flowPoint[0];
             z=s.flowPoint[1];
+            if (ocean) {
+                // Keep the same scratch halo even with a wider flow ramp.
+                double strength = weight * Math.min(1, (WARP_LIMIT - Math.max(Math.abs(x-blockX), Math.abs(z-blockZ))) / 176);
+                x += strength * oceanOffset(worldSeed ^ X_DOMAIN, blockX, blockZ);
+                z += strength * oceanOffset(worldSeed ^ Z_DOMAIN, blockX, blockZ);
+                s.blended = true;
+            }
         } else if (s.displaced) {
             x += weight * offset(worldSeed ^ JITTER_X, blockX, blockZ);
             z += weight * offset(worldSeed ^ JITTER_Z, blockX, blockZ);
