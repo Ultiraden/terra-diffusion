@@ -157,3 +157,43 @@ flow. All 51,000 land samples matched. These windows deliberately include
 boundaries. Do not extrapolate that rate to a whole world. No chunk,
 decoration, fluid or client test was performed. Do not activate in an
 existing world without an explicit transition plan and review.
+
+## Ocean macro comparison
+
+These two offline modes replace nearest-site label selection **only** in
+ocean, with default spacing and an active rect-flow-v1 rectangle. Set one
+of the following JVM options in a fresh process.
+
+* `-Dultira.oceanMacro=province` uses rotated, warped fields with 2,430
+  and 1,960 block lattice intervals.
+* `-Dultira.oceanMacro=contour` uses 3,670 and 2,620 block intervals
+  plus an elevation-dependent displacement. Classification elevation is
+  a terrain proxy. The sampled contexts had no physical bathymetry.
+  Missing elevation produces zero extra displacement.
+* `-Dultira.oceanMacro=off` is the default. Only this mode considers
+  `ultira.oceanBlend`, so the existing v3 comparison remains available.
+
+Intervals define smooth field scales, not measured biome diameters. Both
+variants omit fine edge noise. They change the regional field throughout
+the active rectangle, including its ramp, and preserve the zero-weight
+buffer. Do not use the rectangle as a fade into existing saved terrain.
+The debug decision records the original reference site, whose quantile
+does not choose the winner when the algorithm has an ocean macro suffix.
+
+At each position the original catalog filter, hard climate limits,
+priority and fallback order still determine eligibility. Each admitted
+entry in the winning tier has its own pair of Gaussian fields computed
+from the world seed and stable catalog ID. A quadratic B-spline smooths
+each field in the same warped coordinates. Squared radius gives an
+exponential race time up to a common local scale. Dividing by relative
+weight and choosing the shortest time gives each eligible entry its
+configured share in expectation across independent fields. Actual areas
+in a finite map can vary substantially, especially for large fields and
+rare biomes. A change in the eligible set can still produce a sharp edge.
+
+Run OceanMacroTest and OceanBlendTest in separate JVMs for each variant.
+OceanMacroTest samples 8,192 locations across eight synthetic seeds with
+fixed 1:3 weights. The lower-weight shares measured 25.88% (province)
+and 25.48% (contour). It also checks tier rejection, irrelevant entries,
+missing elevation, depth response and non-default spacing. OceanBlendTest
+checks signed tiles, rectangle scope and partition independence.

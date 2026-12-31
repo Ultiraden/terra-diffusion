@@ -23,6 +23,8 @@ public final class CoherentBiomeSelector<B> {
     private static final boolean ENABLE_WARP = RECT != null || "v1".equals(WARP_MODE);
     private static final boolean FLOW = "rect-flow-v1".equals(WARP_MODE);
     private static final boolean OCEAN_BLEND = Boolean.getBoolean("ultira.oceanBlend");
+    private enum OceanMacro { off, province, contour }
+    private static final OceanMacro MACRO = OceanMacro.valueOf(System.getProperty("ultira.oceanMacro","off"));
     private static final int FLOW_STEPS = 8;
     private static final int WARP_LIMIT = 192 + 72 + 24 + 6;
     private final boolean warp;
@@ -118,6 +120,7 @@ public final class CoherentBiomeSelector<B> {
     private final BiomeCatalogFilter.Compiled[] programs;
     private final int[] programOf;
     private final double[] weights;
+    private final long[] macroSeeds;
     private final Tier[] tiers;
 
     public CoherentBiomeSelector(Snapshot<B> snapshot, long worldSeed, Config config) {
@@ -127,6 +130,7 @@ public final class CoherentBiomeSelector<B> {
         ordered.sort(Comparator.comparing(c -> c.definition().id()));
         this.candidates = List.copyOf(ordered);
         this.programOf = new int[ordered.size()]; this.weights = new double[ordered.size()];
+        macroSeeds = MACRO == OceanMacro.off ? null : new long[ordered.size()];
         Map<Eligibility,Integer> shared = new HashMap<>();
         List<BiomeCatalogFilter.Compiled> compiled = new ArrayList<>();
         // Normal before fallback; larger signed priority first. Never subtract priorities.
@@ -136,6 +140,12 @@ public final class CoherentBiomeSelector<B> {
         String previous = null; double sum = 0;
         for (int i=0;i<ordered.size();i++) {
             Entry e = ordered.get(i).definition();
+            if (macroSeeds != null) {
+                // Stable per entry, independent of the order or presence of other entries.
+                long key = worldSeed ^ LABEL;
+                for (int k=0;k<e.id().length();k++) key=mix64(key ^ e.id().charAt(k));
+                macroSeeds[i]=key;
+            }
             if (e.id().equals(previous)) throw new IllegalArgumentException("duplicate entry ID: "+e.id());
             previous=e.id(); double w=e.selection().weight();
             if (!Double.isFinite(w) || w<0) throw new IllegalArgumentException("invalid weight: "+e.id());
@@ -190,6 +200,8 @@ public final class CoherentBiomeSelector<B> {
         private final byte[] admitted;
         private int epoch,selectedSite,retainedCount,priority,collapsed,belowResolution,weightScaleExponent;
         private boolean fallback, displaced, blended;
+        private boolean macro;
+        private final double[][] knots = macroSeeds == null ? null : new double[candidates.size()][];
         private double total;
         private NoMatch noMatch=NoMatch.NO_ELIGIBLE_POSITIVE_CANDIDATE;
         private long programEvaluations,distanceEvaluations;
@@ -213,6 +225,15 @@ public final class CoherentBiomeSelector<B> {
                 labels[index]=uniform(mix64(base^LABEL));
             }
             evaluatedEpoch=new int[programs.length];admitted=new byte[programs.length];retained=new int[candidates.size()];
+            if (knots!=null) {
+                // Reserve the two 3x3 stencils and their common grid position
+                // only for candidates that could ever be selected in ocean.
+                for (int i=0; i<candidates.size(); i++) {
+                    if (!candidates.get(i).definition().environments().contains(Environment.ocean)) continue;
+                    knots[i]=new double[20];
+                    knots[i][18]=Double.NaN;
+                }
+            }
         }
         public int siteCount() { return nx*nz; }
         public long programEvaluations() { return programEvaluations; }
@@ -228,6 +249,7 @@ public final class CoherentBiomeSelector<B> {
             String algorithm = !displaced ? ALGORITHM : FLOW ? "cellular-v1+warp-rect-flow-v1"
                 : RECT == null ? "cellular-v1+warp-v1" : "cellular-v1+warp-rect-v1";
             if (blended) algorithm += "+ocean-v3";
+            if (macro) algorithm += "+ocean-" + MACRO + "-v1";
             return new Decision(algorithm,new Site(firstCellX+x,firstCellZ+z,siteX[selectedSite],siteZ[selectedSite],labels[selectedSite]),priority,fallback,retainedCount,total,collapsed,belowResolution,weightScaleExponent,noMatch);
         }
     }
@@ -238,7 +260,8 @@ public final class CoherentBiomeSelector<B> {
         if (s.owner!=this) throw new IllegalArgumentException("scratch belongs to another selector");
         if (x<s.minX || x>=s.maxX || z<s.minZ || z>=s.maxZ) throw new IllegalArgumentException("point outside scratch");
         s.retainedCount=0;s.total=0;s.collapsed=0;s.belowResolution=0;s.priority=0;s.fallback=false;s.weightScaleExponent=0;
-        nearest(x,z,s,OCEAN_BLEND && context.environment() == Environment.ocean);
+        nearest(x,z,s,MACRO == OceanMacro.off && OCEAN_BLEND && context.environment() == Environment.ocean);
+        s.macro = MACRO != OceanMacro.off && FLOW && s.displaced && context.environment() == Environment.ocean;
         if (!active) { s.noMatch=NoMatch.INACTIVE_CATALOG; return null; }
         if (s.epoch==Integer.MAX_VALUE) { Arrays.fill(s.evaluatedEpoch,0);s.epoch=0; }
         s.epoch++;
@@ -264,6 +287,7 @@ public final class CoherentBiomeSelector<B> {
             // distorting even 1:3 proportions. Exact power-of-two scaling of this
             // retained tier avoids that bias; global scaling could erase another tier.
             s.weightScaleExponent=s.total<Double.MIN_NORMAL?1023:0;
+            if (s.macro) return macroChoice(context,x,z,s);
             double samplingTotal=Math.scalb(s.total,s.weightScaleExponent);
             double target=samplingTarget(labelsAt(s),samplingTotal), cumulative=0;
             for (int i=0;i<s.retainedCount;i++) {
@@ -276,6 +300,64 @@ public final class CoherentBiomeSelector<B> {
         s.noMatch=NoMatch.NO_ELIGIBLE_POSITIVE_CANDIDATE;return null;
     }
     private static double labelsAt(CoherentBiomeSelector<?>.Scratch s) { return s.labels[s.selectedSite]; }
+
+    // Two independent, equally smoothed Gaussian fields per eligible entry.
+    // Their squared radius / (2 * variance) is exponential with unit rate.
+    // Divide by the catalog weight and take the minimum for a weighted race.
+    // The common variance at this position cancels in every comparison.
+    private Candidate<B> macroChoice(BiomeCatalogFilter.Context context,long x,long z,Scratch s) {
+        if (s.retainedCount==1) return candidates.get(s.retained[0]);
+        double u=(3.0*x+4.0*z)/5, v=(4.0*x-3.0*z)/5;
+        double a=u + 585*noise(worldSeed ^ JITTER_X,x/2130.0,z/2130.0)
+                   + 165*noise(worldSeed ^ X_DOMAIN,u/775,v/775);
+        double b=v + 465*noise(worldSeed ^ JITTER_Z,x/1870.0,z/1870.0)
+                   + 140*noise(worldSeed ^ Z_DOMAIN,u/640,v/640);
+        if (MACRO==OceanMacro.contour) {
+            // The classifier exposes relative elevation, not physical depth.
+            // Displace the field along a curved path to avoid depth stripes.
+            double height=context.number(Field.classification_elevation_m);
+            double depth=Double.isFinite(height) ? Math.max(0,-height) : 0;
+            double t=depth/(depth+170);
+            a=(a+1800*t)/3670;
+            b=(b+2050*t*(1-t))/2620;
+        } else {
+            a/=2430;
+            b/=1960;
+        }
+        // Centered quadratic B-spline basis on a rotated, warped grid.
+        int ax=(int)Math.floor(a+0.5), bz=(int)Math.floor(b+0.5);
+        double dx=a-ax, dz=b-bz;
+        double lx=.5*(.5-dx)*(.5-dx), mx=.75-dx*dx, rx=.5*(.5+dx)*(.5+dx);
+        double lz=.5*(.5-dz)*(.5-dz), mz=.75-dz*dz, rz=.5*(.5+dz)*(.5+dz);
+        double best=Double.POSITIVE_INFINITY;
+        int winner=s.retained[0];
+        for(int k=0;k<s.retainedCount;k++) {
+            int i=s.retained[k];
+            double[] values=s.knots[i];
+            if (values[18]!=ax || values[19]!=bz) {
+                int p=0;
+                for (int j=bz-1;j<=bz+1;j++) for (int h=ax-1;h<=ax+1;h++) {
+                    long seed=base(macroSeeds[i],h,j);
+                    double radius=Math.sqrt(-2*Math.log(1-uniform(mix64(seed ^ JITTER_X))));
+                    double angle=2*Math.PI*uniform(mix64(seed ^ JITTER_Z));
+                    values[p++]=radius*Math.cos(angle);
+                    values[p++]=radius*Math.sin(angle);
+                }
+                values[18]=ax;
+                values[19]=bz;
+            }
+            double g=0,f=0;
+            for (int row=0;row<3;row++) {
+                int n=row*6;
+                double w=row==0 ? lz : row==1 ? mz : rz;
+                g+=w*(lx*values[n]+mx*values[n+2]+rx*values[n+4]);
+                f+=w*(lx*values[n+1]+mx*values[n+3]+rx*values[n+5]);
+            }
+            double score=(g*g+f*f)/(weights[i]/s.total);
+            if (score<best) { best=score; winner=i; }
+        }
+        return candidates.get(winner);
+    }
     static double samplingTarget(double quantile,double total) {
         if (!(quantile>=0 && quantile<1) || !(total>0) || !Double.isFinite(total)) throw new IllegalArgumentException("invalid CDF inputs");
         double target=quantile*total;
