@@ -133,3 +133,27 @@ biomes and crossings on an isolated copy before migration. For complete
 rollback after generation, restore the associated offline snapshot, original
 JAR and original JVM arguments together. Disabling the flag alone leaves
 already-generated chunks unchanged.
+
+## Opt-in ocean trial v3
+
+In the offline Profile 51 rect-flow-v1 configuration only, add
+`-Dultira.oceanBlend=true` to sample the cellular label at an extra
+displacement for Environment.ocean. Default off. Spacing must be 1024.
+Eligibility and priority still use the original local context. This changes
+biome IDs, with no direct edits to elevation, blocks, water or old saves.
+Downstream features may respond differently. The base flow proof does
+not apply to the added noise. Local folds and small islands are deliberate.
+The four amplitudes sum to 176 blocks per axis. A common scale caps the
+combined offset at the existing 294 block scratch halo, with the existing
+rectangle fade and unchanged buffer.
+
+Standalone OceanBlendTest exercises signed coordinates, partition invariance,
+all environment types, disabled margins and active changes. Run in its own
+JVM because the flags are static. The offline trial used the same five
+768-square windows, including a mixed coastline and land control, for all
+variants. V1 favored larger lobes. V2 added fine noise. V3 gives the strongest
+fragmentation. Of 133,320 ocean quart positions, 7,351 changed versus base
+flow. All 51,000 land samples matched. These windows deliberately include
+boundaries. Do not extrapolate that rate to a whole world. No chunk,
+decoration, fluid or client test was performed. Do not activate in an
+existing world without an explicit transition plan and review.

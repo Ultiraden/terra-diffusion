@@ -227,7 +227,7 @@ public final class CoherentBiomeSelector<B> {
             int x=selectedSite%nx,z=selectedSite/nx;
             String algorithm = !displaced ? ALGORITHM : FLOW ? "cellular-v1+warp-rect-flow-v1"
                 : RECT == null ? "cellular-v1+warp-v1" : "cellular-v1+warp-rect-v1";
-            if (blended) algorithm += "+ocean-v1";
+            if (blended) algorithm += "+ocean-v3";
             return new Decision(algorithm,new Site(firstCellX+x,firstCellZ+z,siteX[selectedSite],siteZ[selectedSite],labels[selectedSite]),priority,fallback,retainedCount,total,collapsed,belowResolution,weightScaleExponent,noMatch);
         }
     }
@@ -306,8 +306,8 @@ public final class CoherentBiomeSelector<B> {
     }
     private static double oceanOffset(long seed, double x, double z) {
         double u = (3*x + 4*z)*0.2, v = (4*x - 3*z)*0.2;
-        return 96*noise(seed,u/144,v/144) + 56*noise(seed ^ LABEL,x/48,z/48)
-             + 24*noise(seed ^ JITTER_X,u/16,v/16);
+        return 46*noise(seed,u/108,v/108) + 62*noise(seed ^ LABEL,x/32,z/32)
+             + 46*noise(seed ^ JITTER_X,u/13,v/13) + 22*noise(seed ^ JITTER_Z,x/7,z/7);
     }
     private void nearest(long blockX,long blockZ,Scratch s,boolean ocean) {
         s.blended = false;
