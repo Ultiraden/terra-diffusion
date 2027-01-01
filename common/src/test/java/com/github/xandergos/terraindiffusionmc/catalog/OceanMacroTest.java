@@ -20,7 +20,7 @@ public final class OceanMacroTest {
     }
     public static void main(String[] args) {
         String mode = System.getProperty("ultira.oceanMacro");
-        check(Set.of("province","contour").contains(mode),"Specify province or contour");
+        check(Set.of("province","contour","hybrid").contains(mode),"Specify province, contour or hybrid");
         System.setProperty("ultira.biomeWarp","rect-flow-v1");
         System.setProperty("ultira.biomeWarpRect","-30000000,-30000000,30000001,30000001,32,152");
         var first = entry(1,2,false,1,Map.of());
@@ -42,7 +42,7 @@ public final class OceanMacroTest {
                 var s = selector.scratch(x,z,x+1,z+1);
                 var p = plain.scratch(x,z,x+1,z+1);
                 var chosen = selector.select(shore,x,z,s);
-                check(s.decision().algorithm().endsWith("+ocean-"+mode+"-v1"),"Mode missing");
+                check(s.decision().algorithm().endsWith("+ocean-"+mode+"-v1"+(mode.equals("hybrid") && Boolean.getBoolean("ultira.oceanBlend") ? "+detail" : "")),"Mode missing");
                 check(chosen==first || chosen==second,"Wrong tier");
                 check(chosen==plain.select(shore,x,z,p),"Rejected entries perturbed scores");
                 if(chosen==first) small++;
@@ -58,7 +58,7 @@ public final class OceanMacroTest {
         }
         double fraction=small/(double)n;
         check(Math.abs(fraction-.25)<.03,"1:3 weights "+fraction);
-        check((contourChanges>0)==mode.equals("contour"),"Depth response");
+        check((contourChanges>0)!=mode.equals("province"),"Depth response");
         System.out.printf("PASS %s n=%d smaller=%.4f contourChanges=%d%n",mode,n,fraction,contourChanges);
     }
 }

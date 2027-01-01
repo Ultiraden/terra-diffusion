@@ -197,3 +197,29 @@ fixed 1:3 weights. The lower-weight shares measured 25.88% (province)
 and 25.48% (contour). It also checks tier rejection, irrelevant entries,
 missing elevation, depth response and non-default spacing. OceanBlendTest
 checks signed tiles, rectangle scope and partition independence.
+
+## Hybrid ocean review
+
+Use `-Dultira.oceanMacro=hybrid` with the global rect-flow-v1 test
+settings. Adding `-Dultira.oceanBlend=true` enables detail at 55% of the
+v3 displacement amplitude in the field coordinates. Both are opt-in.
+Hybrid uses a lighter elevation influence than contour, preserves local
+eligibility and uses independent per-entry fields. Elevation is a proxy
+for depth. Hard eligibility boundaries can still look abrupt.
+
+We screened 400 deterministic field variants at 80-block intervals in
+the archived ocean tiles, favoring baseline ID retention, similar area
+shares, and avoiding dominance by any one biome. The resulting fixed
+salt 2 changes only the hybrid field. No world seed or location is
+embedded. This selection is calibrated on one footprint. Other seeds
+and areas may have different diversity. It does not guarantee quotas.
+
+Full-resolution archived review retained all 15 baseline ocean IDs
+across 1,864,071 ocean quarts in both versions. With detail, frozen
+trench recovered to 30,089 samples and twilight reef to 226,440. The
+largest four-connected patch reached 299,277 quarts compared with
+191,584 in v3. Of the ocean samples 1,719,682 switched ID versus the
+baseline. All 290,648 replayed land and 3,937 river quarts matched.
+The detailed five-window replay matched an independent cached terrain
+classification byte for byte (184,320 samples). No decorated chunk,
+migration or existing-boundary compatibility check is implied.

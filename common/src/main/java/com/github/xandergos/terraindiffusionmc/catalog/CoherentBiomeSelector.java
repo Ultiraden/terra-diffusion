@@ -23,7 +23,7 @@ public final class CoherentBiomeSelector<B> {
     private static final boolean ENABLE_WARP = RECT != null || "v1".equals(WARP_MODE);
     private static final boolean FLOW = "rect-flow-v1".equals(WARP_MODE);
     private static final boolean OCEAN_BLEND = Boolean.getBoolean("ultira.oceanBlend");
-    private enum OceanMacro { off, province, contour }
+    private enum OceanMacro { off, province, contour, hybrid }
     private static final OceanMacro MACRO = OceanMacro.valueOf(System.getProperty("ultira.oceanMacro","off"));
     private static final int FLOW_STEPS = 8;
     private static final int WARP_LIMIT = 192 + 72 + 24 + 6;
@@ -143,6 +143,7 @@ public final class CoherentBiomeSelector<B> {
             if (macroSeeds != null) {
                 // Stable per entry, independent of the order or presence of other entries.
                 long key = worldSeed ^ LABEL;
+                if (MACRO==OceanMacro.hybrid) key ^= 2L; // Fixed field variant selected in the Profile 51 regional trial.
                 for (int k=0;k<e.id().length();k++) key=mix64(key ^ e.id().charAt(k));
                 macroSeeds[i]=key;
             }
@@ -250,6 +251,7 @@ public final class CoherentBiomeSelector<B> {
                 : RECT == null ? "cellular-v1+warp-v1" : "cellular-v1+warp-rect-v1";
             if (blended) algorithm += "+ocean-v3";
             if (macro) algorithm += "+ocean-" + MACRO + "-v1";
+            if (macro && MACRO==OceanMacro.hybrid && OCEAN_BLEND) algorithm += "+detail";
             return new Decision(algorithm,new Site(firstCellX+x,firstCellZ+z,siteX[selectedSite],siteZ[selectedSite],labels[selectedSite]),priority,fallback,retainedCount,total,collapsed,belowResolution,weightScaleExponent,noMatch);
         }
     }
@@ -312,7 +314,18 @@ public final class CoherentBiomeSelector<B> {
                    + 165*noise(worldSeed ^ X_DOMAIN,u/775,v/775);
         double b=v + 465*noise(worldSeed ^ JITTER_Z,x/1870.0,z/1870.0)
                    + 140*noise(worldSeed ^ Z_DOMAIN,u/640,v/640);
-        if (MACRO==OceanMacro.contour) {
+        if (MACRO==OceanMacro.hybrid) {
+            // Bend broad provinces with local relief, retaining smaller bays and inlets.
+            double height=context.number(Field.classification_elevation_m);
+            double depth=Double.isFinite(height) ? Math.max(0,-height) : 0;
+            double t=depth/(depth+170);
+            if (OCEAN_BLEND) {
+                a+=0.55*oceanOffset(worldSeed ^ X_DOMAIN,x,z);
+                b+=0.55*oceanOffset(worldSeed ^ Z_DOMAIN,x,z);
+            }
+            a=(a+660*t+85*noise(worldSeed ^ LABEL,u/360,v/360))/2380;
+            b=(b+790*t*(1-t)+72*noise(worldSeed ^ X_DOMAIN,x/295.0,z/295.0))/1870;
+        } else if (MACRO==OceanMacro.contour) {
             // The classifier exposes relative elevation, not physical depth.
             // Displace the field along a curved path to avoid depth stripes.
             double height=context.number(Field.classification_elevation_m);
