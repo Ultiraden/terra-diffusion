@@ -11,7 +11,6 @@ import net.neoforged.neoforge.event.RegisterCommandsEvent;
 import net.neoforged.neoforge.event.level.LevelEvent;
 import net.neoforged.neoforge.event.server.ServerStartingEvent;
 import net.neoforged.neoforge.event.server.ServerAboutToStartEvent;
-import net.neoforged.neoforge.event.server.ServerStoppingEvent;
 import net.neoforged.neoforge.registries.RegisterEvent;
 import net.neoforged.neoforge.event.AddReloadListenerEvent;
 import net.neoforged.neoforge.event.TagsUpdatedEvent;
@@ -39,7 +38,6 @@ public class TerrainDiffusionMc {
         NeoForge.EVENT_BUS.addListener(this::onServerAboutToStart);
         NeoForge.EVENT_BUS.addListener(EventPriority.HIGHEST, this::onGenericLevelLoad);
         NeoForge.EVENT_BUS.addListener(this::onLevelLoad);
-        NeoForge.EVENT_BUS.addListener(this::onServerStopping);
         NeoForge.EVENT_BUS.addListener(this::onRegisterCommands);
         NeoForge.EVENT_BUS.addListener(this::onAddReloadListeners);
         NeoForge.EVENT_BUS.addListener(this::onServerStopped);
@@ -90,10 +88,6 @@ public class TerrainDiffusionMc {
                 (source,seed,scale) -> BiomeCatalogRuntime.bindWorld(world.registryAccess(),source,seed,scale));
     }
 
-    private void onServerStopping(ServerStoppingEvent event) {
-        TerrainDiffusionLifecycle.onServerStopping();
-    }
-
     private void onRegisterCommands(RegisterCommandsEvent event) {
         BiomeDebugCommand.register(event.getDispatcher());
         TerrainDiffusionLifecycle.registerCommands(event.getDispatcher());
@@ -105,7 +99,13 @@ public class TerrainDiffusionMc {
     }
 
     private void onServerStopped(ServerStoppedEvent event) {
-        BiomeCatalogRuntime.release(event.getServer().registryAccess());
+        // Chunk promotion can still query the owning biome source while saves drain.
+        // Keep its classifier bound until NeoForge has finished closing the levels.
+        try {
+            TerrainDiffusionLifecycle.onServerStopping();
+        } finally {
+            BiomeCatalogRuntime.release(event.getServer().registryAccess());
+        }
     }
 
     private void onTagsUpdated(TagsUpdatedEvent event) {
